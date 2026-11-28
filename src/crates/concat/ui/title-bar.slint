@@ -159,6 +159,10 @@ export component TitleBar inherits Rectangle {
     /// A view was picked from the add-panel list.
     callback add-pane(kind: PaneKind);
     callback export-clicked();
+    /// True when the open project carries `.studio-return.json` for one-click
+    /// export and loopback handoff back to Photo Content OS Studio.
+    in property <bool> studio-return-ready;
+    callback export-return-clicked();
 
     height: 32px;
     // The window's ground, not a panel's: the strip is the frame the panes
@@ -283,6 +287,36 @@ export component TitleBar inherits Rectangle {
             HeaderIconButton {
                 glyph: Glyph.settings;
                 clicked => { root.open-settings(); }
+            }
+        }
+
+        if !root.minimal && !root.covered && root.studio-return-ready: VerticalLayout {
+            alignment: center;
+            padding-left: 4px;
+
+            studio-return-button := Rectangle {
+                width: return-label.width + 18px;
+                height: 24px;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.accent;
+                background: return-touch.has-hover ? Theme.field : Colors.transparent;
+
+                animate background { duration: 100ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+                return-label := Text {
+                    x: 9px;
+                    y: (parent.height - self.height) / 2;
+                    text: I18n.t("titleBar.exportReturnStudio");
+                    color: Theme.accent;
+                    font-size: Theme.fs;
+                    font-weight: Theme.weight-title;
+                }
+
+                return-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.export-return-clicked(); }
+                }
             }
         }
 

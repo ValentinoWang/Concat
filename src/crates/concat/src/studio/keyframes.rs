@@ -1819,6 +1819,15 @@ impl Studio {
 
         app.set_on_start(self.on_start);
         app.set_project_name(self.project_name.as_str().into());
+        app.set_studio_return_ready(
+            self.session
+                .as_ref()
+                .is_some_and(|session| {
+                    std::path::Path::new(session.path())
+                        .join(".studio-return.json")
+                        .is_file()
+                }),
+        );
         self.publish_status(app);
         set_changed(app.get_start(), self.start.data(), same_start, |data| {
             app.set_start(data)

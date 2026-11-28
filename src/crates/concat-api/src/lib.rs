@@ -473,6 +473,7 @@ impl Api {
             }
             Request::ProjectList => Ok(Reply::Projects(self.recents())),
             Request::ProjectGet { path } => view(view_of(self.session(&path)?, None)),
+            Request::ProjectSnapshot { path } => view(self.snapshot(&path)?),
             Request::ProjectDocument { path } => Ok(Reply::Document(document_json(
                 &self.session(&path)?.document(),
             ))),
@@ -699,6 +700,18 @@ impl Api {
         }
         let info = projects::open(path).map_err(ApiError::failed)?;
         self.adopt(info)
+    }
+
+    /// [`Request::ProjectSnapshot`]: reads the saved document from disk
+    /// without acquiring `concat.lock` or modifying `self.sessions`.
+    pub fn snapshot(&self, path: &str) -> Result<EditorView, ApiError> {
+        let key = key_of(path);
+        if let Some(session) = self.sessions.get(&key) {
+            return Ok(view_of(session, None));
+        }
+        let info = projects::open(path).map_err(ApiError::failed)?;
+        let session = Session::open_info(&info).map_err(ApiError::failed)?;
+        Ok(view_of(&session, None))
     }
 
     /// Opens a session on a project the host just described and puts it at

@@ -69,10 +69,14 @@ pub enum Action {
     },
     /// `version`, with how this server reaches Concat added.
     Version,
-    /// `project.get`, summarised.
+    /// `project.get` (or `project.snapshot` when `readonly: true`), summarised.
     TimelineRead,
+    /// `addTextClip` with CJK-aware font and portrait-safe sizing defaults.
+    TitleAdd,
     /// Titles at the given times, as one batch.
     Captions,
+    /// Parse a UTF-8 `.srt` subtitle file and place all cues on a caption lane.
+    CaptionsImportSrt,
     /// `export.status` until the job ends or the time is up.
     ExportWait,
     /// `updateClip` with only a mask.
@@ -255,6 +259,13 @@ pub fn catalogue() -> Vec<Tool> {
         )
         .idempotent(),
         method(
+            "media_relink",
+            "Relink clip media in place",
+            "Replaces the underlying media file of an existing clip (`clipId`) with `file`, preserving its timeline placement, track, duration and transforms. Ideal for hot-reloading re-rendered transparent overlay MOVs.",
+            "clips.replace",
+            Summary,
+        ),
+        method(
             "edit_apply",
             "Apply an edit",
             "Applies any one edit command to an open project, as one undoable step. `command` is an object tagged by `op` - every edit the window can make is one, with the same limits and refusals; the typed tools below are the common ones. `{\"op\": \"batch\", \"commands\": [...]}` applies several commands as one atomic, undoable step: all land or none does, and `createdId` is the last id minted inside. A refusal comes back as the sentence the window would show, with nothing changed. Returns the project summary; a command that creates something puts its id in `createdId`.",
@@ -375,12 +386,15 @@ pub fn catalogue() -> Vec<Tool> {
             "Plays a clip faster or slower: `speed` from 0.0625 to 16 (2 is double speed). The same stretch of source is kept, so the clip's length on the timeline changes.",
             "setClipSpeed",
         ),
-        command(
-            "title_add",
-            "Add a title",
-            "Places a title (text over the picture) at `start` seconds for `duration` seconds (4 s when absent). `style` sets the words and look - `content`, `fontFamily`, `fontSize` (fraction of frame height, 0.09 by default), `fontWeight` (100-900), `color` (\"#rrggbb\"), `align`, `background`, `strokeWidth`... - and needs only the fields that differ from the default. `offsetY` places it vertically as a fraction of frame height from the centre (positive is down). With no `trackId` and `above: true` it lands on a lane above the picture. The new clip's id is `createdId`. To give some of its words a look of their own afterwards, use `title_style_words`.",
-            "addTextClip",
-        ),
+        Tool {
+            name: "title_add",
+            title: "Add a title",
+            description: "Places a title (text over the picture) at `start` seconds for `duration` seconds (4 s when absent). `style` sets the words and look - `content`, `fontFamily`, `fontSize` (fraction of frame height; CJK titles default to 0.058 + PingFang SC + maxWidth 0.86 so portrait frames never clip), `fontWeight` (100-900), `color` (\"#rrggbb\"), `align`, `background`, `strokeWidth`... `offsetY` places it vertically as a fraction of frame height from the centre (positive is down). With no `trackId` and `above: true` it lands on a lane above the picture. The new clip's id is `createdId`.",
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            action: Action::TitleAdd,
+        },
         command(
             "title_style_words",
             "Style some of a title's words",
@@ -396,11 +410,20 @@ pub fn catalogue() -> Vec<Tool> {
         Tool {
             name: "captions_add",
             title: "Add captions",
-            description: "Places a run of captions in one undoable step: one title per entry, from `start` to `end` seconds, on a caption lane of their own above the picture (its id is `createdId`; restyle them all at once with `edit_apply` and a `setCaptionLook` command). `style` applies to all of them (its `content` is ignored); without one they look like the window's captions - Hanken Grotesk, weight 600, 0.04 of the frame high. `offsetY` is where they sit, as a fraction of frame height from the centre: 0.35 (the default) is near the bottom, 0 the middle, -0.35 the top.",
+            description: "Places a run of captions in one undoable step: one title per entry, from `start` to `end` seconds, on a caption lane of their own above the picture (its id is `createdId`; restyle them all at once with `edit_apply` and a `setCaptionLook` command). `style` applies to all of them (its `content` is ignored); CJK captions default to PingFang SC weight 600 size 0.042, Latin to Hanken Grotesk weight 600 size 0.04. `offsetY` is where they sit, as a fraction of frame height from the centre: 0.35 (the default) is near the bottom, 0 the middle, -0.35 the top.",
             read_only: false,
             destructive: false,
             idempotent: false,
             action: Action::Captions,
+        },
+        Tool {
+            name: "captions_import_srt",
+            title: "Import SRT captions",
+            description: "Parses a UTF-8 `.srt` subtitle file (`file`) and places every cue onto a caption lane in one undoable step, using CJK-safe PingFang SC typography when Chinese text is present. Avoids importing `.srt` as an audio media item.",
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            action: Action::CaptionsImportSrt,
         },
         command(
             "keyframe_set",
@@ -654,7 +677,45 @@ fn input_schema(schemas: &Schemas, tool: &Tool) -> Option<Value> {
         Action::Method { method, .. } => schemas.method(method),
         Action::Command { op } => schemas.command(op),
         Action::Version => schemas.method("version"),
-        Action::TimelineRead => schemas.method("project.get"),
+        Action::TimelineRead => {
+            let mut schema = schemas.method("project.get")?;
+            schema["properties"]["readonly"] = json!({
+                "type": "boolean",
+                "default": false,
+                "description": "When true, reads a lock-free snapshot from disk even if the Concat desktop window currently has the project open.",
+            });
+            Some(schema)
+        }
+        Action::TitleAdd => schemas.command("addTextClip"),
+        Action::CaptionsImportSrt => {
+            let path = schemas
+                .method("project.get")?
+                .pointer("/properties/path")?
+                .clone();
+            let mut style = schemas.def("TextStyle")?;
+            style["description"] = json!(
+                "Optional shared look for every imported caption; defaults to PingFang SC when CJK text is present."
+            );
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "path": path,
+                    "file": {
+                        "type": "string",
+                        "description": "Absolute path to a UTF-8 .srt subtitle file.",
+                    },
+                    "style": style,
+                    "offsetY": {
+                        "type": "number",
+                        "default": 0.35,
+                        "minimum": -3,
+                        "maximum": 3,
+                        "description": "Vertical placement as a fraction of frame height from the centre, positive down.",
+                    },
+                },
+                "required": ["path", "file"],
+            }))
+        }
         Action::ExportWait => {
             let mut schema = schemas.method("export.status")?;
             schema["properties"]["timeoutSeconds"] = json!({
@@ -768,11 +829,33 @@ fn run(tool: &Tool, arguments: Value, context: Context<'_>) -> Result<Outcome, A
             Ok(Outcome::json(result))
         }
         Action::TimelineRead => {
-            let result = backend.call(request("project.get", arguments)?)?;
+            let readonly = arguments
+                .as_object()
+                .and_then(|fields| fields.get("readonly"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut args = arguments;
+            if let Some(fields) = args.as_object_mut() {
+                fields.remove("readonly");
+            }
+            let method_name = if readonly {
+                "project.snapshot"
+            } else {
+                "project.get"
+            };
+            let result = backend.call(request(method_name, args)?)?;
+            Ok(Outcome::json(summary::view(&result)))
+        }
+        Action::TitleAdd => {
+            let result = backend.call(title_add(arguments)?)?;
             Ok(Outcome::json(summary::view(&result)))
         }
         Action::Captions => {
             let result = backend.call(captions(arguments)?)?;
+            Ok(Outcome::json(summary::view(&result)))
+        }
+        Action::CaptionsImportSrt => {
+            let result = backend.call(captions_import_srt(arguments)?)?;
             Ok(Outcome::json(summary::view(&result)))
         }
         Action::ExportWait => export_wait(arguments, backend, context.cancelled, context.progress),
@@ -808,6 +891,111 @@ fn mask(mut arguments: Value) -> Result<Request, ApiError> {
     )
 }
 
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x3000..=0x303F
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0xFF00..=0xFFEF
+        )
+    })
+}
+
+/// `title_add` with CJK-aware PingFang SC + portrait-safe font size defaults.
+fn title_add(mut arguments: Value) -> Result<Request, ApiError> {
+    if let Some(style) = arguments.get_mut("style").and_then(Value::as_object_mut) {
+        let is_cjk = style
+            .get("content")
+            .and_then(Value::as_str)
+            .map(contains_cjk)
+            .unwrap_or(false);
+        if is_cjk {
+            if !style.contains_key("fontFamily") {
+                style.insert("fontFamily".to_owned(), json!("PingFang SC"));
+            }
+            if !style.contains_key("fontSize") {
+                style.insert("fontSize".to_owned(), json!(0.058));
+            }
+            if !style.contains_key("maxWidth") {
+                style.insert("maxWidth".to_owned(), json!(0.86));
+            }
+        }
+    }
+    edit("addTextClip", arguments)
+}
+
+fn parse_srt_timestamp(raw: &str) -> Option<f64> {
+    let cleaned = raw.trim().replace(',', ".");
+    let mut parts = cleaned.split(':');
+    let h: f64 = parts.next()?.trim().parse().ok()?;
+    let m: f64 = parts.next()?.trim().parse().ok()?;
+    let s: f64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() || h < 0.0 || m < 0.0 || s < 0.0 {
+        return None;
+    }
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+fn parse_srt_cues(content: &str) -> Vec<Value> {
+    let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    let mut cues = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if lines.len() < 2 {
+            continue;
+        }
+        let Some(arrow_idx) = lines.iter().position(|line| line.contains("-->")) else {
+            continue;
+        };
+        let mut sides = lines[arrow_idx].split("-->");
+        let (Some(left), Some(right)) = (sides.next(), sides.next()) else {
+            continue;
+        };
+        let right_ts = right.split_whitespace().next().unwrap_or(right);
+        let (Some(start), Some(end)) = (parse_srt_timestamp(left), parse_srt_timestamp(right_ts))
+        else {
+            continue;
+        };
+        if !(start >= 0.0 && end > start) {
+            continue;
+        }
+        let text = lines[arrow_idx + 1..].join("\n").trim().to_owned();
+        if text.is_empty() {
+            continue;
+        }
+        cues.push(json!({ "start": start, "end": end, "text": text }));
+    }
+    cues
+}
+
+/// `captions_import_srt`: parses a UTF-8 `.srt` file and delegates to `captions`.
+fn captions_import_srt(mut arguments: Value) -> Result<Request, ApiError> {
+    let invalid = |why: &str| ApiError::invalid(format!("invalid arguments: {why}"));
+    let fields = arguments
+        .as_object_mut()
+        .ok_or_else(|| invalid("the arguments are an object"))?;
+    let file = fields
+        .remove("file")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| invalid("missing string field `file`"))?;
+    let raw = std::fs::read_to_string(&file)
+        .map_err(|err| ApiError::failed(format!("could not read SRT file {file}: {err}")))?;
+    let parsed = parse_srt_cues(&raw);
+    if parsed.is_empty() {
+        return Err(invalid("SRT file contains no valid subtitle cues"));
+    }
+    fields.insert("captions".to_owned(), Value::Array(parsed));
+    captions(arguments)
+}
+
 /// `captions_add`: one `placeCaptions`, on a caption lane of their own.
 fn captions(mut arguments: Value) -> Result<Request, ApiError> {
     let invalid = |why: &str| ApiError::invalid(format!("invalid arguments: {why}"));
@@ -821,6 +1009,9 @@ fn captions(mut arguments: Value) -> Result<Request, ApiError> {
         Some(Value::Array(captions)) if !captions.is_empty() => captions,
         _ => return Err(invalid("`captions` is a list of {start, end, text}")),
     };
+    let has_cjk = captions
+        .iter()
+        .any(|c| c.get("text").and_then(Value::as_str).map(contains_cjk).unwrap_or(false));
     let offset = match fields.remove("offsetY") {
         None | Some(Value::Null) => 0.35,
         Some(value) => value
@@ -829,14 +1020,17 @@ fn captions(mut arguments: Value) -> Result<Request, ApiError> {
     };
     let style = match fields.remove("style") {
         None | Some(Value::Null) => json!({
-            "fontFamily": "Hanken Grotesk",
-            "fontSize": 0.04,
+            "fontFamily": if has_cjk { "PingFang SC" } else { "Hanken Grotesk" },
+            "fontSize": if has_cjk { 0.042 } else { 0.04 },
             "fontWeight": 600,
         }),
         // Some words' looks are about one title's words, not every
         // caption's, so a style's runs do not carry over.
         Some(Value::Object(mut style)) => {
             style.remove("runs");
+            if has_cjk && !style.contains_key("fontFamily") {
+                style.insert("fontFamily".to_owned(), json!("PingFang SC"));
+            }
             Value::Object(style)
         }
         Some(_) => return Err(invalid("`style` is an object")),
@@ -1087,6 +1281,14 @@ mod tests {
                 json!({ "path": "/tmp/Cut", "captions": [{ "start": 0.0, "end": 1.5, "text": "Hi" }], "style": { "color": "#ffff00" }, "offsetY": 0.3 }),
             ),
             (
+                "captions_import_srt",
+                json!({ "path": "/tmp/Cut", "file": "/tmp/zh.srt", "offsetY": 0.35 }),
+            ),
+            (
+                "media_relink",
+                json!({ "path": "/tmp/Cut", "clipId": "c1", "file": "/tmp/overlay-v2.mov" }),
+            ),
+            (
                 "keyframe_set",
                 json!({ "path": "/tmp/Cut", "clipId": "c1", "property": "scale", "at": 0.0, "value": 1.0, "ease": [0.42, 0.0, 0.58, 1.0] }),
             ),
@@ -1198,8 +1400,27 @@ mod tests {
                 Action::Method { method, .. } => request(method, sample.clone()),
                 Action::Command { op } => edit(op, sample.clone()),
                 Action::Version => request("version", sample.clone()),
-                Action::TimelineRead => request("project.get", sample.clone()),
+                Action::TimelineRead => {
+                    let mut sample = sample.clone();
+                    let readonly = sample
+                        .as_object_mut()
+                        .and_then(|fields| fields.remove("readonly"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    request(if readonly { "project.snapshot" } else { "project.get" }, sample)
+                }
+                Action::TitleAdd => title_add(sample.clone()),
                 Action::Captions => captions(sample.clone()),
+                Action::CaptionsImportSrt => {
+                    let parsed = parse_srt_cues("1\n00:00:00,000 --> 00:00:01,500\n中文字幕测试\n");
+                    assert_eq!(parsed.len(), 1);
+                    let mut mapped = sample.clone();
+                    if let Some(fields) = mapped.as_object_mut() {
+                        fields.remove("file");
+                        fields.insert("captions".to_owned(), Value::Array(parsed));
+                    }
+                    captions(mapped)
+                }
                 Action::ExportWait => {
                     let mut sample = sample.clone();
                     sample

@@ -2217,6 +2217,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.on_export_clicked(on_window!(|state| {
         state.handle(Msg::Export(ExportMsg::Open));
     }));
+    app.on_export_return_clicked(on_window!(|state| {
+        state.handle(Msg::Export(ExportMsg::ExportAndReturn));
+    }));
     app.on_open_settings(on_window!(|state| {
         state.handle(Msg::Settings(SettingsMsg::Open));
     }));

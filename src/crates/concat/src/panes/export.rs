@@ -76,6 +76,81 @@ pub enum ExportMsg {
     },
     /// The render's worker is done: the file written, or why not.
     Finished(Result<String, Halt>),
+    /// One-click export and loopback handoff back to Photo Content OS Studio,
+    /// driven by `.studio-return.json` inside the project folder.
+    ExportAndReturn,
+    /// Result of the loopback POST back to Studio after export completes.
+    ReturnCompleted(Result<(), String>),
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StudioReturnManifest {
+    project_id: String,
+    project_revision: i64,
+    studio_origin: String,
+    return_path: String,
+    #[serde(default)]
+    nonce: String,
+    #[serde(default)]
+    output_file: String,
+}
+
+fn load_studio_return_manifest(project_dir: &str) -> Result<StudioReturnManifest, String> {
+    let path = std::path::Path::new(project_dir).join(".studio-return.json");
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|err| format!("could not read .studio-return.json: {err}"))?;
+    let manifest: StudioReturnManifest = serde_json::from_str(&raw)
+        .map_err(|err| format!("invalid .studio-return.json: {err}"))?;
+    let origin = manifest.studio_origin.trim();
+    if !(origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:")) {
+        return Err("studioOrigin must be a loopback http://127.0.0.1:<port> address".to_owned());
+    }
+    if !manifest.return_path.starts_with('/') {
+        return Err("returnPath must start with /".to_owned());
+    }
+    Ok(manifest)
+}
+
+fn post_studio_return(manifest: &StudioReturnManifest, written: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let host_port = manifest
+        .studio_origin
+        .trim()
+        .strip_prefix("http://")
+        .ok_or_else(|| "unsupported studioOrigin scheme".to_owned())?
+        .trim_end_matches('/');
+    let body = serde_json::json!({
+        "projectId": manifest.project_id,
+        "projectRevision": manifest.project_revision,
+        "nonce": manifest.nonce,
+        "outputPath": written,
+    })
+    .to_string();
+    let mut stream = TcpStream::connect(host_port)
+        .map_err(|err| format!("connect {host_port} failed: {err}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Concat-Return-Nonce: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        manifest.return_path,
+        host_port,
+        manifest.nonce,
+        body.len(),
+        body,
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| format!("write failed: {err}"))?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let status = resp.lines().next().unwrap_or("");
+    if status.contains(" 200 ") || status.contains(" 201 ") || status.contains(" 202 ") {
+        Ok(())
+    } else {
+        Err(format!("Studio rejected return: {status}"))
+    }
 }
 
 /// The export sheet's state.
@@ -103,6 +178,8 @@ pub struct ExportPane {
     pub written: String,
     /// When the render started, for a real ETA.
     started_at: Option<std::time::Instant>,
+    /// Active Studio return callback queued by one-click "Export & Return".
+    pending_return: Option<StudioReturnManifest>,
 }
 
 impl Default for ExportPane {
@@ -124,6 +201,7 @@ impl Default for ExportPane {
             message: String::new(),
             written: String::new(),
             started_at: None,
+            pending_return: None,
         }
     }
 }
@@ -228,13 +306,23 @@ impl ExportPane {
             ExportMsg::Finished(Ok(written)) => {
                 self.phase = ExportPhase::Done;
                 self.progress = 1.0;
-                self.written = written;
-                studio.notify(&t("export.exportFinished"), false);
+                self.written = written.clone();
+                if let Some(manifest) = self.pending_return.take() {
+                    std::thread::spawn(move || {
+                        let outcome = post_studio_return(&manifest, &written);
+                        on_ui(move |studio, _, _| {
+                            studio.handle(Msg::Export(ExportMsg::ReturnCompleted(outcome)));
+                        });
+                    });
+                } else {
+                    studio.notify(&t("export.exportFinished"), false);
+                }
             }
             // Cancelled: nothing to say. Asked for through the sheet, it
             // already went back to idle; stopped any other way, it does
             // so here rather than go on showing an export that has ended.
             ExportMsg::Finished(Err(Halt::Cancelled)) => {
+                self.pending_return = None;
                 if self.phase == ExportPhase::Running {
                     self.phase = ExportPhase::Idle;
                     self.progress = 0.0;
@@ -243,9 +331,47 @@ impl ExportPane {
             // A failure is said whatever the sheet shows: Cancel pressed
             // as an export was failing does not make its failure a cancel.
             ExportMsg::Finished(Err(Halt::Failed(error))) => {
+                self.pending_return = None;
                 self.phase = ExportPhase::Failed;
                 self.message = error.clone();
                 studio.notify(&tf("export.exportFailed", &[&error]), true);
+            }
+            ExportMsg::ExportAndReturn => {
+                let Some(project_dir) = studio.session.as_ref().map(|s| s.path().to_owned()) else {
+                    return;
+                };
+                match load_studio_return_manifest(&project_dir) {
+                    Ok(manifest) => {
+                        self.open = true;
+                        self.phase = ExportPhase::Idle;
+                        self.message.clear();
+                        self.resolution = Self::own_rung(studio);
+                        self.rate = 0;
+                        self.follow_canvas(studio);
+                        if !manifest.output_file.is_empty() {
+                            let target = std::path::Path::new(&manifest.output_file);
+                            if let Some(parent) = target.parent() {
+                                self.folder = parent.to_string_lossy().into_owned();
+                            }
+                            if let Some(stem) = target.file_stem() {
+                                self.name = stem.to_string_lossy().into_owned();
+                            }
+                        } else {
+                            self.name = "studio-return".to_owned();
+                        }
+                        self.pending_return = Some(manifest);
+                        self.begin(studio, true);
+                    }
+                    Err(err) => {
+                        studio.notify(&tf("export.returnFailed", &[&err]), true);
+                    }
+                }
+            }
+            ExportMsg::ReturnCompleted(Ok(())) => {
+                studio.notify(&t("export.returnedToStudio"), false);
+            }
+            ExportMsg::ReturnCompleted(Err(err)) => {
+                studio.notify(&tf("export.returnFailed", &[&err]), true);
             }
         }
     }
