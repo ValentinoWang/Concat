@@ -69,6 +69,7 @@ fn reply_schema(method: &str, generator: &mut SchemaGenerator) -> Option<Value> 
         "project.create"
         | "project.open"
         | "project.get"
+        | "project.snapshot"
         | "project.setVideo"
         | "edit.apply"
         | "edit.undo"

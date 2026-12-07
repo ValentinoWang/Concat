@@ -94,6 +94,14 @@ pub enum Request {
         /// The project folder.
         path: String,
     },
+    /// A read-only snapshot of a saved project on disk, without taking the
+    /// project lock. Succeeds even while a Concat desktop window has the
+    /// same project open for editing.
+    #[serde(rename = "project.snapshot")]
+    ProjectSnapshot {
+        /// The project folder.
+        path: String,
+    },
     /// The document exactly as a save would write it.
     #[serde(rename = "project.document")]
     ProjectDocument {

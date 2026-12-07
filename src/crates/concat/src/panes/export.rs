@@ -76,6 +76,116 @@ pub enum ExportMsg {
     },
     /// The render's worker is done: the file written, or why not.
     Finished(Result<String, Halt>),
+    /// One-click export and loopback handoff back to Photo Content OS Studio,
+    /// driven by `.studio-return.json` inside the project folder.
+    ExportAndReturn,
+    /// Result of the loopback POST back to Studio after export completes.
+    ReturnCompleted(Result<(), String>),
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StudioReturnManifest {
+    project_id: String,
+    #[serde(alias = "revision")]
+    project_revision: i64,
+    origin: String,
+    export_id: String,
+    studio_origin: String,
+    return_path: String,
+    nonce: String,
+    #[serde(alias = "outputFile")]
+    output_path: String,
+}
+
+impl StudioReturnManifest {
+    fn port(&self) -> Result<u16, String> {
+        let origin = self.studio_origin.trim_end_matches('/');
+        origin.strip_prefix("http://127.0.0.1:")
+            .or_else(|| origin.strip_prefix("http://localhost:"))
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port > 0)
+            .ok_or_else(|| "invalid local address".to_owned())
+    }
+
+    fn target(&self) -> Result<(String, String), String> {
+        self.port()?;
+        let path = std::path::Path::new(&self.output_path);
+        let token = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic());
+        if !token(&self.return_path) || !self.return_path.starts_with('/')
+            || self.return_path.starts_with("//") || !token(&self.nonce)
+            || self.project_id.trim().is_empty() || self.project_revision < 1
+            || self.origin.trim().is_empty() || self.export_id.trim().is_empty()
+            || !path.is_absolute() || path.extension().and_then(|v| v.to_str()) != Some("mp4")
+            || path.components().any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err("invalid return ticket".into());
+        }
+        let folder = path.parent().ok_or("missing directory")?;
+        let stem = path.file_stem().and_then(|v| v.to_str()).ok_or("missing name")?;
+        if file_name(stem).as_deref() != Some(stem) || stem == "studio-return" {
+            return Err("invalid output name".into());
+        }
+        match path.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err.to_string()),
+            Ok(_) => return Err("output already exists".into()),
+        }
+        Ok((folder.to_string_lossy().into_owned(), stem.to_owned()))
+    }
+
+    fn body(&self, written: &str) -> Result<String, String> {
+        if written != self.output_path {
+            return Err("unexpected export destination".into());
+        }
+        Ok(serde_json::json!({
+            "origin": self.origin,
+            "projectId": self.project_id,
+            "revision": self.project_revision,
+            "exportId": self.export_id,
+            "nonce": self.nonce,
+            "outputPath": written,
+        }).to_string())
+    }
+}
+
+fn load_studio_return_manifest(project_dir: &str) -> Result<StudioReturnManifest, String> {
+    let path = std::path::Path::new(project_dir).join(".studio-return.json");
+    let raw = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+    serde_json::from_str(&raw).map_err(|err| err.to_string())
+}
+
+fn post_studio_return(manifest: &StudioReturnManifest, written: &str) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let host_port = SocketAddr::from(([127, 0, 0, 1], manifest.port()?));
+    let body = manifest.body(written)?;
+    let mut stream = TcpStream::connect_timeout(&host_port, Duration::from_secs(5))
+        .map_err(|err| err.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(15))).map_err(|err| err.to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|err| err.to_string())?;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Concat-Return-Nonce: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        manifest.return_path,
+        host_port,
+        manifest.nonce,
+        body.len(),
+        body,
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| format!("write failed: {err}"))?;
+    let mut resp = String::new();
+    BufReader::new(stream.take(1024)).read_line(&mut resp).map_err(|err| err.to_string())?;
+    let mut status = resp.split_ascii_whitespace();
+    if matches!(status.next(), Some("HTTP/1.1" | "HTTP/1.0"))
+        && matches!(status.next(), Some("200" | "201" | "202"))
+    {
+        Ok(())
+    } else {
+        Err("Studio rejected return".into())
+    }
 }
 
 /// The export sheet's state.
@@ -103,6 +213,8 @@ pub struct ExportPane {
     pub written: String,
     /// When the render started, for a real ETA.
     started_at: Option<std::time::Instant>,
+    /// Active Studio return callback queued by one-click "Export & Return".
+    pending_return: Option<StudioReturnManifest>,
 }
 
 impl Default for ExportPane {
@@ -124,6 +236,7 @@ impl Default for ExportPane {
             message: String::new(),
             written: String::new(),
             started_at: None,
+            pending_return: None,
         }
     }
 }
@@ -228,13 +341,23 @@ impl ExportPane {
             ExportMsg::Finished(Ok(written)) => {
                 self.phase = ExportPhase::Done;
                 self.progress = 1.0;
-                self.written = written;
-                studio.notify(&t("export.exportFinished"), false);
+                self.written = written.clone();
+                if let Some(manifest) = self.pending_return.take() {
+                    std::thread::spawn(move || {
+                        let outcome = post_studio_return(&manifest, &written);
+                        on_ui(move |studio, _, _| {
+                            studio.handle(Msg::Export(ExportMsg::ReturnCompleted(outcome)));
+                        });
+                    });
+                } else {
+                    studio.notify(&t("export.exportFinished"), false);
+                }
             }
             // Cancelled: nothing to say. Asked for through the sheet, it
             // already went back to idle; stopped any other way, it does
             // so here rather than go on showing an export that has ended.
             ExportMsg::Finished(Err(Halt::Cancelled)) => {
+                self.pending_return = None;
                 if self.phase == ExportPhase::Running {
                     self.phase = ExportPhase::Idle;
                     self.progress = 0.0;
@@ -243,9 +366,44 @@ impl ExportPane {
             // A failure is said whatever the sheet shows: Cancel pressed
             // as an export was failing does not make its failure a cancel.
             ExportMsg::Finished(Err(Halt::Failed(error))) => {
+                self.pending_return = None;
                 self.phase = ExportPhase::Failed;
                 self.message = error.clone();
                 studio.notify(&tf("export.exportFailed", &[&error]), true);
+            }
+            ExportMsg::ExportAndReturn => {
+                if self.phase == ExportPhase::Running || self.pending_return.is_some() {
+                    return;
+                }
+                let Some(session) = studio.session.as_ref() else { return };
+                let ticket = load_studio_return_manifest(session.path())
+                    .and_then(|m| m.target().map(|target| (m, target)));
+                let Ok((manifest, (folder, name))) = ticket else {
+                    studio.notify(&t("export.invalidReturn"), true);
+                    return;
+                };
+                self.resolution = Self::own_rung(studio);
+                self.rate = 0;
+                self.codec = 0;
+                if self.codec(studio).container() != "mp4"
+                    || format!("{}/{name}.mp4", folder.trim_end_matches('/')) != manifest.output_path
+                {
+                    studio.notify(&t("export.invalidReturn"), true);
+                    return;
+                }
+                self.open = true;
+                self.folder = folder;
+                self.name = name;
+                self.begin(studio, false);
+                if self.phase == ExportPhase::Running {
+                    self.pending_return = Some(manifest);
+                }
+            }
+            ExportMsg::ReturnCompleted(Ok(())) => {
+                studio.notify(&t("export.returnedToStudio"), false);
+            }
+            ExportMsg::ReturnCompleted(Err(_)) => {
+                studio.notify(&t("export.returnFailed"), true);
             }
         }
     }
@@ -785,6 +943,27 @@ fn file_name(typed: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_return_binds_each_export_to_one_ticket() {
+        let mut outputs = Vec::new();
+        for id in ["e1", "e2"] {
+            let path = std::env::temp_dir().join(format!("concat-{}-{id}.mp4", std::process::id()));
+            let manifest: StudioReturnManifest = serde_json::from_value(serde_json::json!({
+                "projectId": "p", "revision": 1, "origin": "cut", "exportId": id,
+                "outputPath": path, "nonce": id, "studioOrigin": "http://127.0.0.1:12345",
+                "returnPath": "/api/concat/return"
+            })).unwrap();
+            let (_, stem) = manifest.target().unwrap();
+            assert!(manifest.body("wrong.mp4").is_err());
+            let body = manifest.body(path.to_str().unwrap()).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["exportId"], id);
+            assert_eq!(value["outputPath"], path.to_str().unwrap());
+            outputs.push(stem);
+        }
+        assert_ne!(outputs[0], outputs[1]);
+    }
 
     /// A name is a file's or the export does not start: trimmed, never
     /// empty, never a path, and none of the characters Windows refuses.

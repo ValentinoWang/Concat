@@ -474,6 +474,7 @@ impl Api {
             }
             Request::ProjectList => Ok(Reply::Projects(self.recents())),
             Request::ProjectGet { path } => view(view_of(self.session(&path)?, None)),
+            Request::ProjectSnapshot { path } => view(self.snapshot(&path)?),
             Request::ProjectDocument { path } => Ok(Reply::Document(document_json(
                 &self.session(&path)?.document(),
             ))),
@@ -721,6 +722,29 @@ impl Api {
         }
         let info = projects::open(path).map_err(ApiError::failed)?;
         self.adopt(info)
+    }
+
+    /// [`Request::ProjectSnapshot`]: reads the saved document from disk
+    /// without acquiring `concat.lock` or modifying `self.sessions`.
+    pub fn snapshot(&self, path: &str) -> Result<EditorView, ApiError> {
+        let info = projects::open(path).map_err(ApiError::failed)?;
+        // Opening a Session can recover pending saves and write an opened copy.
+        let doc = concat_host::session::read_document(Path::new(path))
+            .map_err(ApiError::failed)?
+            .ok_or_else(|| ApiError::failed("no saved timeline"))?;
+        Ok(EditorView {
+            project: document_json(&doc),
+            can_undo: false,
+            can_redo: false,
+            settings: SettingsView {
+                name: info.name,
+                width: info.width as _,
+                height: info.height as _,
+                rate_num: info.rate_num as _,
+                rate_den: info.rate_den as _,
+            },
+            created_id: None,
+        })
     }
 
     /// Opens a session on a project the host just described and puts it at
